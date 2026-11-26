@@ -1,2 +1,1 @@
-# AI-Tech-Phys-data
-Datasäilö tiedostojen lisäämiseen AI-Tech-Phys-projektia varten.
+# AI Technical physics project work
