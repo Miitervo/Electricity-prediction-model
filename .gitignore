@@ -5,7 +5,12 @@ __pycache__/
 .cache/
 
 # Generated datasets and preprocessing objects
-/Data/processed_data/
+/training_data/processed_data/
+/data/processed_data/
+/data/electricity/*.csv
+/data/weather/*.csv
+/data/forecast/*.csv
+/predictions/
 
 # Trained models and comparison reports
 /models/

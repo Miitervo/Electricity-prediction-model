@@ -10,7 +10,7 @@ from model_support.results import plt
 # Summarize validation metrics and variation between random seeds
 # ================================================================================================
 
-def save_comparison_summary(output_directory, results):
+def save_comparison_summary(output_directory, results, reference_experiment=None):
 
     summary = pd.DataFrame(results).groupby("experiment", sort=False).agg(
         runs=("mae_MW", "size"),
@@ -24,6 +24,11 @@ def save_comparison_summary(output_directory, results):
     summary["improvement_over_previous_day_percent"] = (
         (1 - summary["mae_MW"] / day_mae) * 100 if day_mae > 0 else np.nan
     )
+    if reference_experiment is not None:
+        reference_mae = summary.loc[reference_experiment, "mae_MW"]
+        summary["improvement_over_reference_percent"] = (
+            (1 - summary["mae_MW"] / reference_mae) * 100 if reference_mae > 0 else np.nan
+        )
     summary = summary.sort_values("mae_MW")
     summary.to_csv(output_directory / "comparison_summary.csv")
 
@@ -46,3 +51,4 @@ def save_comparison_summary(output_directory, results):
     plt.tight_layout()
     plt.savefig(output_directory / "comparison.png")
     plt.close()
+    return summary

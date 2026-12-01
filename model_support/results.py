@@ -55,7 +55,8 @@ def create_run_directory(directory):
 
 
 def save_run_configuration(output_directory, prepared, experiments, seeds, epochs,
-                           batch_size, patience, learning_rate, source_files=()):
+                           batch_size, patience, learning_rate, source_files=(),
+                           extra_configuration=None):
 
     shutil.copy2(PREPROCESSING_FILE, output_directory / PREPROCESSING_FILE.name)
     train_time = pd.to_datetime(prepared["train_timestamps"], utc=True)
@@ -77,7 +78,12 @@ def save_run_configuration(output_directory, prepared, experiments, seeds, epoch
         "hidden_units": [128, 64],
         "target": prepared["target_name"].item(),
         "weather_data_kind": prepared["weather_data_kind"].item(),
-        "consumption_lags_hours": prepared["consumption_lags_hours"].tolist(),
+        "prepared_consumption_lags_hours": prepared["consumption_lags_hours"].tolist(),
+        "consumption_lags_hours": sorted({
+            int(column.removeprefix("consumption_lag_").removesuffix("h"))
+            for columns in experiments.values() for column in columns
+            if column.startswith("consumption_lag_") and column.endswith("h")
+        }),
         "train_end_utc": prepared["train_end_utc"].item(),
         "training_period": [train_time.min().isoformat(), train_time.max().isoformat()],
         "validation_period": [val_time.min().isoformat(), val_time.max().isoformat()],
@@ -95,6 +101,9 @@ def save_run_configuration(output_directory, prepared, experiments, seeds, epoch
         "availability": "Real forecasts require weather forecasts and consumption measurements published before the issue time."
     }
 
+    if extra_configuration:
+        configuration.update(extra_configuration)
+
     with (output_directory / "run_config.json").open("w", encoding="utf-8") as file:
         json.dump(configuration, file, indent=4, ensure_ascii=False)
 
@@ -107,8 +116,10 @@ def save_model_artifacts(output_directory, name, model, history):
     model.save(output_directory / f"{name}.keras")
     plt.figure(figsize=(12, 5))
     epochs = np.arange(1, len(history.history["loss"]) + 1)
-    plt.plot(epochs, history.history["loss"], label="Training loss")
-    plt.plot(epochs, history.history["val_loss"], label="Validation loss")
+    train_key = "mse_MW2" if "mse_MW2" in history.history else "loss"
+    val_key = "val_mse_MW2" if "val_mse_MW2" in history.history else "val_loss"
+    plt.plot(epochs, history.history[train_key], label="Training MSE")
+    plt.plot(epochs, history.history[val_key], label="Validation MSE")
     plt.xlabel("Epoch")
     plt.ylabel("MSE (MW²)")
     plt.title(name.replace("_", " "))
@@ -166,3 +177,28 @@ def save_prediction_reports(output_directory, predictions, example_columns):
     plt.tight_layout()
     plt.savefig(output_directory / "prediction_example.png")
     plt.close()
+
+# ================================================================================================
+# Save normal training results and an optional equal-weight seed ensemble
+# ================================================================================================
+
+def save_training_results(output_directory, predictions, results, model_names, experiment):
+
+    example_columns = ["actual_MW", model_names[0]]
+    final_metrics = results[0]
+    ensembles = {}
+    if len(model_names) > 1:
+        name = f"{experiment}_ensemble"
+        predictions[name] = predictions[model_names].to_numpy(dtype=np.float64).mean(axis=1)
+        final_metrics = calculate_metrics(predictions["actual_MW"].to_numpy(), predictions[name].to_numpy())
+        results.append({"experiment": name, "seed": None, **final_metrics})
+        ensembles[name] = {"members": model_names, "weight_per_member": 1 / len(model_names)}
+        example_columns.append(name)
+
+    pd.DataFrame(results).to_csv(output_directory / "metrics.csv", index=False)
+    predictions.to_csv(output_directory / "validation_predictions.csv")
+    (output_directory / "ensembles.json").write_text(
+        json.dumps(ensembles, indent=4), encoding="utf-8"
+    )
+    save_prediction_reports(output_directory, predictions, example_columns)
+    return final_metrics

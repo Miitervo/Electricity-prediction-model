@@ -8,9 +8,10 @@ import numpy as np
 import pandas as pd
 
 from neural_network_prototype import (
-    BATCH_SIZE, EPOCHS, LEARNING_RATE, PATIENCE, SEED, train_model
+    BATCH_SIZE, EPOCHS, LEARNING_RATE, PATIENCE, SEED, build_model
 )
 from model_support.data import get_experiments, load_prepared_data, select_inputs
+from model_support.training import train_reference_model
 from model_support.results import (
     calculate_metrics, create_run_directory, save_model_artifacts,
     save_prediction_reports, save_run_configuration
@@ -97,10 +98,11 @@ def main():
             name = f"{experiment}_seed{seed}"
             print(f"\nTraining {name}: {train_inputs.shape[1]} input features")
 
-            model, history, predicted, metrics = train_model(
+            model, history, predicted, metrics = train_reference_model(
                 train_inputs, y_train, val_inputs, y_val,
                 seed=seed, epochs=args.epochs, batch_size=args.batch_size,
-                verbose=args.verbose, history_file=output_directory / f"{name}_history.csv"
+                verbose=args.verbose, history_file=output_directory / f"{name}_history.csv",
+                model_builder=build_model, patience=PATIENCE
             )
             predictions[name] = predicted
             results.append({"experiment": experiment, **metrics})

@@ -5,23 +5,23 @@ import os
 
 os.environ["KERAS_BACKEND"] = "torch"
 
-import argparse
-import time
-from pathlib import Path
+import json
 
-import numpy as np
+import joblib
 import pandas as pd
 import keras
 from keras import layers
 
-from model_support.data import MODELS_DIRECTORY, get_experiments, load_prepared_data, select_inputs
+from model_support.data import MODELS_DIRECTORY, PROCESSED_DATA_DIRECTORY, load_prepared_data
+from model_support.features import prepare_feature_views
+from model_support.bundle import save_bundle
+from model_support.training import train_experiment
 from model_support.results import (
-    calculate_metrics, create_run_directory, save_model_artifacts,
-    save_prediction_reports, save_run_configuration
+    create_run_directory, save_model_artifacts, save_run_configuration, save_training_results
 )
 
 # ================================================================================================
-# 1. Global training parameters
+# 1. Best tested configuration: scaled residuals with temperature and consumption history
 # ================================================================================================
 
 EPOCHS = 50
@@ -30,132 +30,117 @@ SEED = 42
 PATIENCE = 10
 LEARNING_RATE = 0.001
 
+MODEL_NAME = "combined_model"
+MODEL_SETTINGS = {
+    "view": "temperature_and_consumption_history", "target": "scaled_residual",
+    "hidden_units": [128, 64], "learning_rate": LEARNING_RATE,
+    "batch_size": BATCH_SIZE, "regularization": 0.0, "initializer": "glorot_uniform"
+}
+
 # ================================================================================================
 # 2. Shared network definition
 # ================================================================================================
 
-def build_model(n_features):
+def build_model(n_features, hidden_units=(128, 64), learning_rate=LEARNING_RATE,
+                regularization=0.0, initializer="glorot_uniform", include_mse=False):
 
     model = keras.Sequential([
         layers.Input(shape=(n_features,)),
-        layers.Dense(128, activation="relu"),
-        layers.Dense(64, activation="relu"),
+        *[layers.Dense(
+            units, activation="relu", kernel_initializer=initializer,
+            kernel_regularizer=keras.regularizers.L2(regularization) if regularization else None
+        ) for units in hidden_units],
         layers.Dense(1)
     ])
-
     model.compile(
-        optimizer=keras.optimizers.Adam(learning_rate=LEARNING_RATE),
-        loss="mse",
-        metrics=["mae"]
+        optimizer=keras.optimizers.Adam(learning_rate=learning_rate),
+        loss="mse", metrics=["mae", "mse"] if include_mse else ["mae"]
     )
     return model
 
 # ================================================================================================
-# 3. Shared training procedure for the combined model and comparison experiments
+# 3. Train the promoted model, optionally averaging several seeded models
 # ================================================================================================
 
-def train_model(train_inputs, y_train, val_inputs, y_val, seed=SEED, epochs=EPOCHS,
-                batch_size=BATCH_SIZE, verbose=2, history_file=None):
+def train_combined_model(epochs=EPOCHS, batch_size=BATCH_SIZE, seeds=(SEED,),
+                         results_dir=MODELS_DIRECTORY, verbose=2, early_stopping=True):
 
-    keras.backend.clear_session()
-    keras.utils.set_random_seed(seed)
-    model = build_model(train_inputs.shape[1])
-
-    callbacks = [
-        keras.callbacks.EarlyStopping(
-            monitor="val_loss", patience=PATIENCE, restore_best_weights=True
-        ),
-        keras.callbacks.TerminateOnNaN()
-    ]
-    if history_file is not None:
-        callbacks.append(keras.callbacks.CSVLogger(str(history_file)))
-
-    start_time = time.perf_counter()
-    history = model.fit(
-        train_inputs, y_train,
-        validation_data=(val_inputs, y_val),
-        epochs=epochs, batch_size=batch_size,
-        callbacks=callbacks, shuffle=True, verbose=verbose
-    )
-    training_seconds = time.perf_counter() - start_time
-
-    if not all(np.isfinite(values).all() for values in history.history.values()):
-        raise ValueError("Non-finite training metrics detected!")
-
-    # Evaluate the restored best weights, rather than the last epoch's weights.
-    predicted = model.predict(val_inputs, batch_size=batch_size, verbose=0).reshape(-1)
-    train_metrics = model.evaluate(
-        train_inputs, y_train, batch_size=batch_size, verbose=0, return_dict=True
-    )
-    metrics = {
-        "seed": seed,
-        "features": train_inputs.shape[1],
-        "epochs_run": len(history.history["loss"]),
-        "best_epoch": int(np.argmin(history.history["val_loss"]) + 1),
-        "training_seconds": training_seconds,
-        "train_mae_MW": float(train_metrics["mae"]),
-        **calculate_metrics(y_val, predicted)
-    }
-    return model, history, predicted, metrics
-
-# ================================================================================================
-# 4. Train and save the combined model when this file is executed directly
-# ================================================================================================
-
-def main():
-
-    parser = argparse.ArgumentParser(description="Train the combined electricity consumption model.")
-    parser.add_argument("--epochs", type=int, default=EPOCHS)
-    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
-    parser.add_argument("--seed", type=int, default=SEED)
-    parser.add_argument("--results-dir", type=Path, default=MODELS_DIRECTORY)
-    parser.add_argument("--verbose", type=int, choices=[0, 1, 2], default=2)
-    args = parser.parse_args()
-
-    if args.epochs < 1 or args.batch_size < 1:
-        parser.error("Epochs and batch size must be positive.")
-    if args.seed < 0 or args.seed >= 2**32:
-        parser.error("Seed must be an integer between 0 and 2**32 - 1.")
+    seeds = list(seeds)
+    if epochs < 1 or batch_size < 1:
+        raise ValueError("Epochs and batch size must be positive.")
+    if not seeds or len(set(seeds)) != len(seeds) or any(seed < 0 or seed >= 2**32 for seed in seeds):
+        raise ValueError("Seeds must be unique integers between 0 and 2**32 - 1.")
 
     prepared = load_prepared_data()
-    experiment = "history_weather_calendar"
-    selected_columns = get_experiments(prepared)[experiment]
-    train_inputs, val_inputs = select_inputs(prepared, selected_columns)
-    output_directory = create_run_directory(args.results_dir)
+    views, feature_metadata = prepare_feature_views(prepared)
+    settings = {**MODEL_SETTINGS, "batch_size": batch_size}
+    view = views[settings["view"]]
+    output_directory = create_run_directory(results_dir)
 
     save_run_configuration(
-        output_directory, prepared, {experiment: selected_columns},
-        [args.seed], args.epochs, args.batch_size, PATIENCE, LEARNING_RATE
+        output_directory, prepared, {MODEL_NAME: view["columns"]}, seeds,
+        epochs, batch_size, PATIENCE if early_stopping else None, LEARNING_RATE,
+        source_files=[PROCESSED_DATA_DIRECTORY / "electricity_and_weather.csv"],
+        extra_configuration={
+            "experiment_settings": {MODEL_NAME: settings},
+            "input_feature_columns": view["columns"],
+            "feature_preprocessing_file": "feature_preprocessing.pkl",
+            "saved_model_output_units": "MW",
+            "early_stopping_enabled": early_stopping,
+            "early_stopping_monitor": "val_mse" if early_stopping else None,
+            "saved_weight_selection": "best_validation_epoch" if early_stopping else "final_epoch",
+            "history_units": "loss/mse/mae use scaled-residual units; *_MW and *_MW2 use consumption units."
+        }
     )
-
-    print("Training the combined history, weather, and calendar model.")
-    print("Input features:", train_inputs.shape[1])
-    print("Training observations:", len(prepared["y_train"]))
-    print("Validation observations:", len(prepared["y_val"]))
-    print("Evaluation uses observed weather; this is not an operational 24-hour forecast.")
-    print("Saving model to:", output_directory)
-
-    name = f"{experiment}_seed{args.seed}"
-    model, history, predicted, metrics = train_model(
-        train_inputs, prepared["y_train"], val_inputs, prepared["y_val"],
-        seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
-        verbose=args.verbose, history_file=output_directory / f"{name}_history.csv"
-    )
-
-    save_model_artifacts(output_directory, name, model, history)
-    pd.DataFrame([{"experiment": experiment, **metrics}]).to_csv(
-        output_directory / "metrics.csv", index=False
-    )
+    joblib.dump(feature_metadata, output_directory / "feature_preprocessing.pkl")
     predictions = pd.DataFrame({
-        "actual_MW": prepared["y_val"], name: predicted
+        "actual_MW": prepared["y_val"]
     }, index=pd.to_datetime(prepared["val_timestamps"], utc=True))
     predictions.index.name = "Time"
-    predictions.to_csv(output_directory / "validation_predictions.csv")
-    save_prediction_reports(output_directory, predictions, ["actual_MW", name])
+    results, model_names, transformations = [], [], {}
 
+    print("Training scaled residuals with weather, calendar, temperature history, and consumption history.")
+    print("Input features:", len(view["columns"]))
+    print("Training observations:", len(prepared["y_train"]))
+    print("Validation observations:", len(prepared["y_val"]))
+    print("Evaluation uses observed weather on a separate validation period.")
+    print("Saving models to:", output_directory)
+
+    for seed in seeds:
+        name = f"{MODEL_NAME}_seed{seed}"
+        model, history, predicted, metrics, transformation = train_experiment(
+            view, prepared, settings, feature_metadata, seed, epochs,
+            output_directory / f"{name}_history.csv", verbose=verbose,
+            model_builder=build_model, patience=PATIENCE, early_stopping=early_stopping
+        )
+        save_model_artifacts(output_directory, name, model, history)
+        model_names.append(name)
+        predictions[name] = predicted
+        results.append({"experiment": MODEL_NAME, **metrics})
+        transformations[name] = transformation
+        pd.DataFrame(results).to_csv(output_directory / "metrics.csv", index=False)
+        predictions.to_csv(output_directory / "validation_predictions.csv")
+        (output_directory / "target_transformations.json").write_text(
+            json.dumps(transformations, indent=4), encoding="utf-8"
+        )
+        print(f"Seed {seed}: validation MAE {metrics['mae_MW']:.2f} MW")
+
+    metrics = save_training_results(output_directory, predictions, results, model_names, MODEL_NAME)
+    save_bundle(output_directory, model_names, view["columns"], {
+        "training_run": output_directory.name, "early_stopping_enabled": early_stopping,
+        "saved_weight_selection": "best_validation_epoch" if early_stopping else "final_epoch"
+    })
     print(f"\nValidation MAE: {metrics['mae_MW']:.2f} MW")
     print(f"Validation RMSE: {metrics['rmse_MW']:.2f} MW")
-    print("Model saved successfully:", output_directory)
+    print("Training outputs saved successfully:", output_directory)
+    return output_directory
+
+
+def main(argv=None):
+
+    import sys
+    from main import main as run
+    return run(["--train", *(sys.argv[1:] if argv is None else argv)])
 
 
 if __name__ == "__main__":

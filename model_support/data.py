@@ -11,10 +11,13 @@ import pandas as pd
 # ================================================================================================
 
 PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
-PROCESSED_DATA_DIRECTORY = PROJECT_DIRECTORY / "Data" / "processed_data"
+TRAINING_DATA_DIRECTORY = PROJECT_DIRECTORY / "training_data"
+PREDICTION_DATA_DIRECTORY = PROJECT_DIRECTORY / "data"
+PROCESSED_DATA_DIRECTORY = TRAINING_DATA_DIRECTORY / "processed_data"
 PREPARED_DATA_FILE = PROCESSED_DATA_DIRECTORY / "prepared_data.npz"
 PREPROCESSING_FILE = PROCESSED_DATA_DIRECTORY / "preprocessing_objects.pkl"
 MODELS_DIRECTORY = PROJECT_DIRECTORY / "models"
+PREDICTIONS_DIRECTORY = PROJECT_DIRECTORY / "predictions"
 LOCAL_TIMEZONE = "Europe/Helsinki"
 
 # ================================================================================================
@@ -31,7 +34,7 @@ def load_prepared_data():
     }
 
     if not PREPARED_DATA_FILE.is_file() or not PREPROCESSING_FILE.is_file():
-        raise FileNotFoundError("Prepared data is missing. Run Dataset.py and data_preprocessing.py first.")
+        raise FileNotFoundError("Prepared training data is missing. Run python main.py --train first.")
 
     with np.load(PREPARED_DATA_FILE, allow_pickle=False) as archive:
         if not required_keys.issubset(archive.files):

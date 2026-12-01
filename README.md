@@ -1,115 +1,91 @@
-# AI Technical physics project work
+# Electricity consumption prediction
 
-Electricity consumption prediction from weather data using Keras 3 with the PyTorch backend.
-
-Requires Python 3.11 or newer. Run commands from the project root.
-
-Create the environment and install dependencies (PowerShell):
+Python 3.11+, Keras 3, and the PyTorch backend. Run commands from the project root.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-Place the consumption CSV in `Data/electricity/` and weather CSVs in
-`Data/weather/`. The electricity filename and date range are configured in
-`Dataset.py`.
+Historical training CSVs live in `training_data/electricity/` and
+`training_data/weather/`. Put new consumption CSVs in `data/electricity/`, weather
+observations in `data/weather/`, and weather forecasts in `data/forecast/`.
+Each folder can contain multiple station/period files; standard Fingrid/FMI
+exports do not require specific filenames.
 
-Generated data stays in `Data/processed_data/`: the combined
-`electricity_and_weather.csv`, `prepared_data.npz`, and `preprocessing_objects.pkl`.
-The preprocessing script itself remains at the project root.
-
-Run the scripts in order:
+Train a three-seed ensemble, automatically combining and preprocessing training data:
 
 ```powershell
-.\.venv\Scripts\python.exe Dataset.py
-.\.venv\Scripts\python.exe data_preprocessing.py
-.\.venv\Scripts\python.exe neural_network_prototype.py
+python main.py --train
 ```
 
-`Dataset.py` displays a diagnostic plot by default; close it to let the script
-finish saving the combined dataset. The training script selects the PyTorch
-backend automatically.
-
-`neural_network_prototype.py` trains only the combined history, weather, and
-calendar model. Each run saves its model, metrics, history, validation predictions,
-plots, and preprocessing snapshot in `models/<UTC timestamp>/`. Use `--seed` to
-choose a random seed and `--epochs` to change the maximum number of epochs.
-
-The network definition and training function are shared with the optional
-comparison runner. Importing the network module does not start training.
-Shared data-loading and output helpers are in `model_support/`.
-
-In VS Code, select `.venv\Scripts\python.exe` as the Python interpreter.
-You can optionally activate the environment with `.\.venv\Scripts\Activate.ps1`
-and then use `python` directly.
-
-The preprocessing script now adds consumption measurements exactly 24 and 168
-elapsed UTC hours before each target timestamp. Rows without either historical
-measurement are excluded from every experiment, so all methods use the same
-training and validation observations. Weather imputation and scaling are fitted
-only on the training period. The current chronological split is retained.
-
-The optional `model_comparison/` package compares three baselines (training mean,
-previous day, and previous week) with three networks:
-
-- Weather and calendar features.
-- Consumption history and calendar features.
-- Consumption history, weather, and calendar features.
-
-All networks use the same 128/64 hidden-layer architecture, learning rate, and
-early stopping settings. The default comparison uses seed 42 and up to 50 epochs
-per network. To compare several random seeds:
+New models and frozen preprocessing bundles are saved under `models/<UTC timestamp>/`.
+To run every requested epoch and save the final weights:
 
 ```powershell
-.\.venv\Scripts\python.exe -m model_comparison --seeds 42 43 44
+python main.py --train --epochs 50 --no-early-stopping
 ```
 
-For a quick check of the complete workflow:
+The previously selected frozen ensemble is ready at `models/frozen_combined/`.
+Drop November exports into `data/`, then run:
 
 ```powershell
-.\.venv\Scripts\python.exe -m model_comparison --epochs 3 --verbose 0
+python main.py --predict --start 2026-11-01 --end 2026-12-01
 ```
 
-Each comparison creates a separate `model_comparison/results/<UTC timestamp>/`
-directory with:
+Prediction boundaries are UTC, with the end excluded. Processing is automatic;
+the frozen models/scalers are loaded without retraining. Available October
+history is read from `training_data/`. November evaluation uses observed weather
+and actual consumption history updated for each daily 24-hour prediction.
 
-- `comparison_summary.csv`: mean validation MAE/RMSE and variation across seeds.
-- `metrics.csv`: per-run metrics, selected epoch, and training time.
-- `validation_predictions.csv`: actual consumption and every method's predictions
-  at identical UTC timestamps.
-- `errors_by_period.csv`: errors by Finnish local month, weekday (Monday = 0),
-  and hour; positive bias means overprediction.
-- A `.keras` model, training history CSV, and loss plot for each network and seed.
-- `comparison.png` and `prediction_example.png` for visual inspection.
-- `run_config.json` and a copy of `preprocessing_objects.pkl` to preserve input
-  feature order, preprocessing, seeds, package versions, and input file hashes.
+For a future 24-hour prediction from weather forecasts:
 
-Plots are saved automatically. Positive improvement percentages in the summary
-mean lower MAE than the previous-day baseline. Standard deviation is undefined
-for a single run. Short workflow checks are not meaningful accuracy benchmarks.
-
-The main folders are:
-
-```text
-Data/
-    electricity/             Downloaded consumption CSVs
-    weather/                 Downloaded weather CSVs
-    processed_data/          Generated datasets and preprocessing objects (ignored)
-model_support/               Shared data loading and output helpers
-model_comparison/            Comparison code
-    results/                 Comparison outputs (ignored)
-models/                      Combined-model training outputs (ignored)
+```powershell
+python main.py --predict --start 2027-03-01 --hours 24 --weather-kind forecast
 ```
 
-Existing comparison results have been moved from `results/` into
-`model_comparison/results/` without changing their contents. Paths to processed
-data and default output folders are resolved relative to the project, rather
-than the current working directory. Run the module command from the project root.
+Supply **14 preceding days of measured consumption**, **72 preceding hours of
+observed weather** in `data/weather/`, and forecasts for the requested 24 hours
+in `data/forecast/`. Existing history can also come from `training_data/`;
+new measurements override overlaps. Gaps in essential consumption inputs cause an error.
+Forecast place names such as `Helsinki` are matched to the model's station names automatically.
+See [input formats and history requirements](data/README.md).
 
-These experiments use observed weather at the target timestamp and historical
-consumption. They are retrospective comparisons, not operational 24-hour-ahead
-forecasts. A real forecast must use weather forecasts available at its issue
-time, and consumption intervals that have already ended and been published.
-The current validation period is development data; a separate, unused later
-period is still needed for final testing.
+Outputs, processed inputs, predictions, optional accuracy metrics, and graphs go
+in `predictions/<UTC timestamp>/`.
+
+| Flag | Type / possible values | Default | Explanation |
+| --- | --- | --- | --- |
+| `--train` | Logical switch | Off | Prepare training data and train models. |
+| `--predict` | Logical switch | Off | Load a frozen bundle and process prediction inputs. |
+| `--epochs` | Positive integer | `50` | Maximum training epochs; exact count with early stopping disabled. |
+| `--no-early-stopping` | Logical switch | Off | Train all epochs and save final-epoch weights. Otherwise, stop after 10 epochs without validation-MSE improvement and restore the best weights. |
+| `--batch-size` | Positive integer | `128` | Training samples per batch. |
+| `--seeds` | One or more unique integers, `0`–`4294967295` | `42 43 44` | Train models whose predictions are averaged. |
+| `--seed` | Integer, `0`–`4294967295` | Unset | Train one model instead of the default ensemble. |
+| `--reuse-prepared` | Logical switch | Off | Train from existing prepared arrays instead of rebuilding them. |
+| `--train-start` | Finnish local date/time | `2023-10-01 00:00` | Start of the training/validation data period. |
+| `--train-end` | Finnish local date/time | `2026-11-01 00:00` | End of that data period, excluded. |
+| `--train-cutoff` | Finnish local date/time | `2026-04-01 00:00` | Split between training and validation. |
+| `--start` | UTC date/time or explicit timezone offset | Required for prediction | First prediction timestamp, on a 15-minute boundary. |
+| `--end` | UTC date/time or explicit timezone offset | Start + duration | Prediction end, excluded; alternative to `--hours`. |
+| `--hours` | Positive integer | `24` | Prediction duration; forecast mode allows up to 24 hours. |
+| `--weather-kind` | `observations` or `forecast` | `observations` | Use `weather/` or `forecast/` for the predicted period. |
+| `--model-dir` | Folder path | `models/frozen_combined/` | Frozen bundle used for prediction. |
+| `--data-dir` | Folder path | `data/` | Root of the electricity, weather, and forecast input folders. |
+| `--history-dir` | Folder path | `training_data/` | Archive supplying available earlier measurements. |
+| `--results-dir` | Folder path | `models/` for training; `predictions/` for prediction | Parent folder for timestamped output runs. |
+| `--verbose` | `0`, `1`, or `2` | `2` | Training output: silent, progress bar, or one line per epoch. |
+| `--help` / `-h` | Logical switch | Off | Show command-line help. |
+
+Logical switches take no value: include the flag to enable it. Choose exactly
+one of `--train` and `--predict`; `--seed`/`--seeds` and `--end`/`--hours` are also
+mutually exclusive. Training date flags apply when rebuilding data;
+`--reuse-prepared` keeps the dates already stored in the prepared arrays.
+
+The model learns a standardized correction to yesterday's consumption from
+individual-station weather, calendar, and temperature/consumption history.
+The selected ensemble achieved about **255 MW MAE** on observed-weather development
+validation; November is reserved for testing it. See [comparisons and checks](model_comparison/TESTING.md).
+Generated data, models, prediction inputs, and results are ignored by Git.
