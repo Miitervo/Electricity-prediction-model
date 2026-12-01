@@ -83,7 +83,7 @@ def build_frozen_inputs(raw, index, configuration, base, extra, forecast_start=N
 # Merge new files with available training history, retaining exact timestamps across gaps
 # ================================================================================================
 
-def load_prediction_data(data_directory, history_directory, start, end, weather_kind, weather_columns=None):
+def load_prediction_data(data_directory, history_directory, start, end, weather_kind, weather_columns=None, forecast_file=None):
 
     data_directory, history_directory = Path(data_directory), Path(history_directory)
     if weather_kind == "forecast" and end - start > pd.Timedelta(hours=24):
@@ -92,7 +92,7 @@ def load_prediction_data(data_directory, history_directory, start, end, weather_
     new_weather, new_weather_files = read_weather(data_directory / "weather")
     forecast_files = []
     if weather_kind == "forecast":
-        prediction_weather, forecast_files = read_weather(data_directory / "forecast", issued_at=start)
+        prediction_weather, forecast_files = read_weather(forecast_file if forecast_file is not None else data_directory / "forecast", issued_at=start)
         if prediction_weather.empty:
             raise ValueError("Add forecast CSVs to data/forecast/ (including the requested period).")
     else:
@@ -129,7 +129,8 @@ def predict(args, start, end):
     import keras
 
     configuration, base, extra = load_bundle(args.model_dir)
-    raw, sources, prediction_weather = load_prediction_data(args.data_dir, args.history_dir, start, end, args.weather_kind, base["weather_columns"])
+    raw, sources, prediction_weather = load_prediction_data(args.data_dir, args.history_dir, start, end, args.weather_kind,
+        base["weather_columns"], forecast_file=getattr(args, "fetched_forecast_file", None))
     index = pd.date_range(start, end, freq="15min", inclusive="left", name="Time")
     missing_columns = set(base["weather_columns"]) - set(prediction_weather)
     if missing_columns:
@@ -190,6 +191,7 @@ def predict(args, start, end):
         "evaluation": "Rolling daily 24-hour predictions using measured history." if args.weather_kind == "observations" else "Single forecast issued at the start; future consumption excluded from inputs.",
         "prediction_observations": len(index), "scored_observations": int(scored.sum()), "imputed_weather_features": imputed,
         "forecast_station_mapping": prediction_weather.attrs.get("station_mapping", {}),
+        "fetched_forecast_file": str(args.fetched_forecast_file.resolve()) if getattr(args, "fetched_forecast_file", None) is not None else None,
         "source_sha256": {str(path.resolve()): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
     }
     (output / "prediction_config.json").write_text(json.dumps(report, indent=4), encoding="utf-8")

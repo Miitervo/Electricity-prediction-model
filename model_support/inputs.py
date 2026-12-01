@@ -89,7 +89,8 @@ def read_electricity(directory):
 
 def read_weather(directory, issued_at=None):
 
-    frames, files = [], sorted(Path(directory).glob("*.csv"))
+    directory = Path(directory)
+    frames, files = [], [directory] if directory.is_file() else sorted(directory.glob("*.csv"))
     for path in files:
         frame = read_csv(path)
         if "forecast_issued_at" in frame:

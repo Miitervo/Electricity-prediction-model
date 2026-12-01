@@ -39,14 +39,19 @@ the frozen models/scalers are loaded without retraining. Available October
 history is read from `training_data/`. November evaluation uses observed weather
 and actual consumption history updated for each daily 24-hour prediction.
 
-For a future 24-hour prediction from weather forecasts:
+Fetch forecasts and predict the next 24 hours in one command:
 
 ```powershell
-python main.py --predict --start 2027-03-01 --hours 24 --weather-kind forecast
+python main.py --predict --weather-kind forecast --fetch-forecast
 ```
 
-Supply **14 preceding days of measured consumption**, **72 preceding hours of
-observed weather** in `data/weather/`, and forecasts for the requested 24 hours
+`--fetch-forecast` downloads fresh FMI forecasts from Kilotavu for the selected
+model's municipalities and uses the new snapshot for prediction. Without
+`--start`, it selects the next whole UTC hour after downloading. Recent measured
+history must cover the selected start time. To download only, run
+`python fetch_forecasts.py`; `--places Kuopio` checks a single municipality.
+
+Supply **14 preceding days of measured consumption** in `data/electricity`, **72 preceding hours of observed weather data** in `data/weather/`, and forecasts for the requested 24 hours
 in `data/forecast/`. Existing history can also come from `training_data/`;
 new measurements override overlaps. Gaps in essential consumption inputs cause an error.
 Forecast place names such as `Helsinki` are matched to the model's station names automatically.
@@ -58,10 +63,11 @@ in `predictions/<UTC timestamp>/`.
 | Flag | Values / default | Purpose |
 | --- | --- | --- |
 | `--train` / `--predict` | Logical switches; choose one | Train models or run frozen prediction. |
-| `--start` | UTC date/time; required for prediction | First prediction timestamp. |
+| `--start` | UTC date/time; inferred when fetching | First prediction timestamp; required without `--fetch-forecast`. |
 | `--end` | UTC date/time | Prediction end, excluded; alternative to `--hours`. |
 | `--hours` | Positive integer; `24` | Prediction duration; forecasts allow up to 24 hours. |
 | `--weather-kind` | `observations` (default) or `forecast` | Select observed weather or forecast inputs. |
+| `--fetch-forecast` | Logical switch; off | Download before prediction; requires `--predict --weather-kind forecast`. |
 | `--model-dir` | Folder; `models/frozen_combined/` | Select the frozen model bundle. |
 | `--epochs` | Positive integer; `50` | Maximum training epochs. |
 | `--no-early-stopping` | Logical switch; off | Run all epochs and save final weights. |
@@ -75,3 +81,5 @@ individual-station weather, calendar, and temperature/consumption history.
 The selected ensemble achieved about **255 MW MAE** on observed-weather development
 validation; November is reserved for testing it. See [comparisons and checks](model_comparison/TESTING.md).
 Generated data, models, prediction inputs, and results are ignored by Git.
+
+Data credits, licences, and a reusable attribution statement: [DATA_SOURCES.md](DATA_SOURCES.md).

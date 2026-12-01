@@ -46,6 +46,33 @@ Time,electricity_MW
 ```
 
 For forecasts, put files in `forecast/` and use `--weather-kind forecast`.
+To fetch current FMI forecasts from [Kilotavu](https://kilotavu.com/ennuste.php?paikka=Kuopio)
+and predict in one command:
+
+```powershell
+python main.py --predict --weather-kind forecast --fetch-forecast
+```
+
+Main uses municipality names from the selected frozen model, saves a combined
+UTC CSV and source metadata in `forecast/`, then predicts using that exact
+snapshot. Older files remain available but do not override the new snapshot.
+Without `--start`, the prediction window starts at the next whole UTC hour after
+downloading. An explicit `--start` must be a future whole hour. Use `--hours` for
+a shorter horizon; `--end` requires an explicit `--start`. Recent measured
+consumption and observed weather must still cover the required history.
+
+For download only, run `python fetch_forecasts.py`. The standalone script derives
+municipalities from `training_data/processed_data/electricity_and_weather.csv`;
+`--places Kuopio` limits locations and `--processed-data` selects another CSV.
+Finnish local times are converted to UTC with daylight-saving handling. No
+additional Python packages are needed.
+
+The downloader uses the FMI table, not the separate MET Norway table. The
+`forecast_issued_at` field conservatively records retrieval time because the
+table does not expose the underlying model's issuance time. Keep these snapshots
+to build a forecast archive; the script cannot retrieve past forecasts. The
+existing prediction pipeline holds hourly forecasts for the 15-minute grid.
+
 Names can be full station names or the first part before a space or dash:
 `Helsinki` matches `Helsinki-Vantaa lentoasema`, and `Tampere` matches
 `Tampere-Pirkkala lentoasema`. Matching ignores case. If several model stations
@@ -79,3 +106,5 @@ unused in observation mode. Consumption supplies scores and measured history for
 later daily predictions. Model predictions are never fed back as consumption
 history. Prepared inputs and reports are saved under `predictions/`, leaving the
 frozen model and its preprocessing files unchanged.
+
+For source credits and reuse notices, see [data attribution and licences](../DATA_SOURCES.md).

@@ -10,6 +10,8 @@ __pycache__/
 /data/electricity/*.csv
 /data/weather/*.csv
 /data/forecast/*.csv
+/data/forecast/*.json
+/data/forecast/*.tmp
 /predictions/
 
 # Trained models and comparison reports

@@ -20,7 +20,7 @@ to reuse a verified reference. Add `--epochs 1 --seeds 42` for a quick workflow 
 Run the temporal-feature, training-statistics, and saved-model checks:
 
 ```powershell
-python -m unittest model_comparison.test_improvements model_comparison.test_prediction
+python -m unittest model_comparison.test_improvements model_comparison.test_prediction model_comparison.test_forecast_download
 ```
 
 Outputs are saved under `results/`, with improvement runs in `results/improvements/`.
@@ -45,10 +45,11 @@ Full reference for `main.py` (comparison commands above have their own `--help`)
 | `--train-start` | Finnish local date/time | `2023-10-01 00:00` | Start of the training/validation data period. |
 | `--train-end` | Finnish local date/time | `2026-11-01 00:00` | End of that data period, excluded. |
 | `--train-cutoff` | Finnish local date/time | `2026-04-01 00:00` | Split between training and validation. |
-| `--start` | UTC date/time or explicit timezone offset | Required for prediction | First prediction timestamp, on a 15-minute boundary. |
+| `--start` | UTC date/time or explicit timezone offset | Required unless fetching | First prediction timestamp, on a 15-minute boundary; fetching requires a future whole hour. |
 | `--end` | UTC date/time or explicit timezone offset | Start + duration | Prediction end, excluded; alternative to `--hours`. |
 | `--hours` | Positive integer | `24` | Prediction duration; forecast mode allows up to 24 hours. |
 | `--weather-kind` | `observations` or `forecast` | `observations` | Use `weather/` or `forecast/` for the predicted period. |
+| `--fetch-forecast` | Logical switch | Off | Download fresh Kilotavu forecasts before prediction; requires `--predict --weather-kind forecast`. Without `--start`, use the downloaded window's next whole UTC hour. |
 | `--model-dir` | Folder path | `models/frozen_combined/` | Frozen bundle used for prediction. |
 | `--data-dir` | Folder path | `data/` | Root of the electricity, weather, and forecast input folders. |
 | `--history-dir` | Folder path | `training_data/` | Archive supplying available earlier measurements. |
@@ -60,3 +61,4 @@ Logical switches take no value: include the flag to enable it. Choose exactly
 one of `--train` and `--predict`; `--seed`/`--seeds` and `--end`/`--hours` are also
 mutually exclusive. Training date flags apply when rebuilding data;
 `--reuse-prepared` keeps the dates already stored in the prepared arrays.
+When fetching, `--end` requires `--start`; otherwise use `--hours` (default 24).
