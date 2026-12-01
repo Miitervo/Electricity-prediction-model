@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+.keras/
+.cache/
+
+# Generated datasets and preprocessing objects
+/Data/processed_data/
+
+# Trained models and comparison reports
+/models/
+/model_comparison/results/

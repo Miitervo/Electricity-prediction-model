@@ -3,14 +3,19 @@
 
 import pandas as pd
 import numpy as np
+import joblib
 
 from sklearn.preprocessing import StandardScaler
+
+from model_support.data import (
+    PROCESSED_DATA_DIRECTORY, PREPARED_DATA_FILE, PREPROCESSING_FILE
+)
 
 # ================================================================================================
 # Global parameter
 # ================================================================================================
 
-DATA_FILE = "electricity_and_weather.csv"
+DATA_FILE = PROCESSED_DATA_DIRECTORY / "electricity_and_weather.csv"
 
 # Training: 2.5 years
 TRAIN_END = "2026-04-01 00:00"
@@ -19,6 +24,10 @@ TRAIN_END = "2026-04-01 00:00"
 LOCAL_TIMEZONE = "Europe/Helsinki"
 
 TARGET = "electricity_MW"
+
+# Historical measurements relative to each target timestamp, in elapsed UTC hours.
+# This comparison uses observed weather, not archived weather forecasts.
+CONSUMPTION_LAGS_HOURS = [24, 168]
 
 # ================================================================================================
 # 1. Load dataset
@@ -80,7 +89,25 @@ print("\nMissing values after numerical conversion:")
 print(data.isna().sum().sort_values(ascending=False).head(10))
 
 # ================================================================================================
-# 3. Remove observations with missing target or no weather data
+# 3. Create historical electricity consumption features
+# ================================================================================================
+
+history_columns = []
+
+for hours in CONSUMPTION_LAGS_HOURS:
+
+    column = f"consumption_lag_{hours}h"
+    history_columns.append(column)
+
+    # Match exact timestamps before removing rows with missing observations.
+    # A shift by row count would give incorrect lags when timestamps are missing.
+    previous_timestamps = data.index - pd.Timedelta(hours=hours)
+    data[column] = data[TARGET].reindex(previous_timestamps).to_numpy()
+
+print("\nHistorical consumption features:", history_columns)
+
+# ================================================================================================
+# 4. Remove observations with missing target, weather, or consumption history
 # ================================================================================================
 
 # Remove missing electricity observations
@@ -100,10 +127,16 @@ print(
 
 data = data.loc[~all_weather_missing].copy()
 
+# Use the same complete history for every model and both historical baselines.
+# Missing historical consumption is not replaced with invented measurements.
+missing_history = data[history_columns].isna().any(axis=1)
+print("Observations with missing consumption history:", missing_history.sum())
+data = data.loc[~missing_history].copy()
+
 print("Dataset shape after removing missing observations:", data.shape)
 
 # ================================================================================================
-# 4. Create time-related features (weekday, daytime, weekend indicator)
+# 5. Create time-related features (weekday, daytime, weekend indicator)
 # ================================================================================================
 
 # Convert UTC timestamps to Finnish local time
@@ -137,8 +170,15 @@ data["day_of_year_cos"] = np.cos(2 * np.pi * day_of_year / 366)
 # Weekend indicator
 data["is_weekend"] = (day_of_week >= 5).astype(int)
 
+calendar_columns = [
+    "hour_sin", "hour_cos",
+    "weekday_sin", "weekday_cos",
+    "day_of_year_sin", "day_of_year_cos",
+    "is_weekend"
+]
+
 # ================================================================================================
-# 5. Separate input features and target
+# 6. Separate input features and target
 # ================================================================================================
 
 feature_columns = [
@@ -152,7 +192,7 @@ y = data[TARGET].copy()
 print("Number of input features:", len(feature_columns))
 
 # ================================================================================================
-# 6. Split training and validation data chronologically
+# 7. Split training and validation data chronologically
 # ================================================================================================
 
 train_end = pd.Timestamp(
@@ -180,8 +220,11 @@ print("End:", X_val.index.max())
 print("\nTraining observations:", len(X_train))
 print("Validation observations:", len(X_val))
 
+if X_train.empty or X_val.empty:
+    raise ValueError("Training and validation periods must both contain observations!")
+
 # ================================================================================================
-# 7. Handle remaining missing weather values
+# 8. Handle remaining missing weather values
 # ================================================================================================
 
 # Check that all input features are numerical
@@ -191,16 +234,29 @@ if not all(
 ):
     raise TypeError("Non-numerical features detected!")
 
-training_medians = X_train.median()
-
 # Calculate medians using ONLY training data
 training_medians = X_train.median()
 
-# Check that no feature is entirely missing in training data
-if training_medians.isna().any():
-    raise ValueError(
-        "Some features contain no valid training observations!"
-    )
+# Exclude features that cannot be imputed from training observations.
+# Make this decision using training data only, and keep both splits identical.
+missing_features = training_medians.index[training_medians.isna()].tolist()
+
+if missing_features:
+    print("\nDropping features with no valid training observations:")
+    for column in missing_features:
+        print(column)
+
+    X_train = X_train.drop(columns=missing_features)
+    X_val = X_val.drop(columns=missing_features)
+    training_medians = training_medians.drop(index=missing_features)
+
+feature_columns = X_train.columns.tolist()
+weather_columns = [col for col in weather_columns if col in feature_columns]
+
+if not weather_columns:
+    raise ValueError("No weather features contain valid training observations!")
+
+print("Number of usable input features:", len(feature_columns))
 
 # Apply the training medians to both datasets
 X_train = X_train.fillna(training_medians)
@@ -211,7 +267,7 @@ print("Training:", X_train.isna().sum().sum())
 print("Validation:", X_val.isna().sum().sum())
 
 # ================================================================================================
-# 8. Standardize input features
+# 9. Standardize input features
 # ================================================================================================
 
 scaler = StandardScaler()
@@ -231,7 +287,7 @@ X_train = X_train_scaled.astype(np.float32)
 X_val = X_val_scaled.astype(np.float32)
 
 # ================================================================================================
-# 9. Final verification
+# 10. Final verification
 # ================================================================================================
 
 print("\n================================================")
@@ -256,31 +312,56 @@ print("X_val:", np.isnan(X_val).sum())
 print("y_train:", np.isnan(y_train).sum())
 print("y_val:", np.isnan(y_val).sum())
 
+for name, values in [
+    ("X_train", X_train), ("X_val", X_val),
+    ("y_train", y_train), ("y_val", y_val)
+]:
+    if not np.isfinite(values).all():
+        raise ValueError(f"Non-finite values detected in {name}!")
+
 # ================================================================================================
-# 10. Save prepared datasets and preprocessing objects
+# 11. Save prepared datasets and preprocessing objects
 # ================================================================================================
 
+PROCESSED_DATA_DIRECTORY.mkdir(parents=True, exist_ok=True)
+
 np.savez_compressed(
-    "prepared_data.npz",
+    PREPARED_DATA_FILE,
     X_train=X_train,
     y_train=y_train,
     X_val=X_val,
     y_val=y_val,
-    feature_columns=np.array(feature_columns),
-    train_timestamps=X.index[train_mask].astype(str).to_numpy(),
-    val_timestamps=X.index[val_mask].astype(str).to_numpy()
+    schema_version=np.array(2),
+    target_name=np.array(TARGET),
+    weather_data_kind=np.array("observations"),
+    feature_columns=np.array(feature_columns, dtype=str),
+    weather_columns=np.array(weather_columns, dtype=str),
+    calendar_columns=np.array(calendar_columns, dtype=str),
+    history_columns=np.array(history_columns, dtype=str),
+    consumption_lags_hours=np.array(CONSUMPTION_LAGS_HOURS),
+    train_end_utc=np.array(train_end.isoformat()),
+    train_timestamps=X.index[train_mask].astype(str).to_numpy(dtype=str),
+    val_timestamps=X.index[val_mask].astype(str).to_numpy(dtype=str),
+    baseline_day_val=X.loc[val_mask, "consumption_lag_24h"].to_numpy(dtype=np.float32),
+    baseline_week_val=X.loc[val_mask, "consumption_lag_168h"].to_numpy(dtype=np.float32)
 )
 
 # Save scaler and imputation values for later use
-import joblib
-
 joblib.dump(
     {
         "scaler": scaler,
         "training_medians": training_medians,
-        "feature_columns": feature_columns
+        "feature_columns": feature_columns,
+        "weather_columns": weather_columns,
+        "calendar_columns": calendar_columns,
+        "history_columns": history_columns,
+        "missing_features": missing_features,
+        "consumption_lags_hours": CONSUMPTION_LAGS_HOURS,
+        "train_end_utc": train_end.isoformat(),
+        "weather_data_kind": "observations",
+        "schema_version": 2
     },
-    "preprocessing_objects.pkl"
+    PREPROCESSING_FILE
 )
 
 print("\nPrepared datasets saved successfully!")

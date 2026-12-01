@@ -7,6 +7,8 @@ import matplotlib.pyplot as plt
 import os
 from pathlib import Path
 
+from model_support.data import PROJECT_DIRECTORY, PROCESSED_DATA_DIRECTORY
+
 TESTMODE = True
 PRINT_DETAILED_WEATHER_REPORT = True
 
@@ -40,7 +42,7 @@ expected_index = pd.date_range(
 )
 
 # Load the data
-electricity_file = "data/fingrid_124_2023-10-01T0000_2026-11-01T0000.csv"
+electricity_file = PROJECT_DIRECTORY / "Data/electricity/124_2023-10-01T0000_2026-11-01T0000.csv"
 
 electricity = pd.read_csv(electricity_file, sep=";")
 
@@ -88,7 +90,7 @@ print("Electricity dataset shape:", electricity.shape)
 # Load wheather data
 # ================================================================================================
 
-weather_files = sorted(Path("data/weather").glob("*.csv"))
+weather_files = sorted((PROJECT_DIRECTORY / "Data/weather").glob("*.csv"))
 
 # Common timeline based on electricity measurements
 common_index = electricity.index
@@ -363,4 +365,5 @@ if TESTMODE:
 # ================================================================================================
     
 if SAVE_DATA:
-    data.to_csv("electricity_and_weather.csv")
+    PROCESSED_DATA_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    data.to_csv(PROCESSED_DATA_DIRECTORY / "electricity_and_weather.csv")
