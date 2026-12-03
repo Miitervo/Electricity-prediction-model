@@ -7,6 +7,21 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 ```
+On macOS/Linux:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Alternatively, Conda (available, for example, through Miniconda) can be used to create and manage the Python environment. Replace env_name with your your chosen environment name.
+
+```bash
+conda create -n env_name python=3.12 pip
+conda activate env_name
+python -m pip install -r requirements.txt
+```
 
 Historical training CSVs live in `training_data/electricity/` and
 `training_data/weather/`. Put new consumption CSVs in `data/electricity/`, weather
