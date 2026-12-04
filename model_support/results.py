@@ -133,7 +133,7 @@ def save_model_artifacts(output_directory, name, model, history):
 # Save errors by local calendar period and plot the first validation week
 # ================================================================================================
 
-def save_prediction_reports(output_directory, predictions, example_columns):
+def save_prediction_reports(output_directory, predictions, example_columns, example_labels=None):
 
     local_time = predictions.index.tz_convert(LOCAL_TIMEZONE)
     periods = {
@@ -169,7 +169,7 @@ def save_prediction_reports(output_directory, predictions, example_columns):
     week_end = predictions.index.min() + pd.Timedelta(days=7)
     week = predictions.loc[predictions.index < week_end].copy()
     week.index = week.index.tz_convert(LOCAL_TIMEZONE)
-    week[example_columns].plot(figsize=(14, 5), linewidth=1)
+    week[example_columns].rename(columns=example_labels or {}).plot(figsize=(14, 5), linewidth=1)
     plt.ylabel("Electricity consumption (MW)")
     plt.xlabel("Time (Europe/Helsinki)")
     plt.title("First validation week: actual and predicted consumption")

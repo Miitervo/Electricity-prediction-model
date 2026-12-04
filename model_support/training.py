@@ -76,7 +76,10 @@ def train_experiment(view, prepared, settings, feature_metadata, seed, epochs,
     keras.backend.clear_session()
     keras.utils.set_random_seed(seed)
     train_inputs, val_inputs = view["train"], view["val"]
-    baseline_index = view["columns"].index("consumption_lag_24h")
+    residual = "residual" in settings["target"]
+    baseline_index = view["columns"].index("consumption_lag_24h") if "consumption_lag_24h" in view["columns"] else None
+    if residual and baseline_index is None:
+        raise ValueError("Residual prediction requires consumption_lag_24h as an input.")
     baseline_mean = feature_metadata["baseline_feature_mean"]
     baseline_scale = feature_metadata["baseline_feature_scale"]
 
@@ -84,7 +87,7 @@ def train_experiment(view, prepared, settings, feature_metadata, seed, epochs,
         return values[:, baseline_index].astype(np.float64) * baseline_scale + baseline_mean
 
     transformation = fit_target_transform(
-        prepared["y_train"], baseline(train_inputs), settings["target"]
+        prepared["y_train"], baseline(train_inputs) if residual else None, settings["target"]
     )
 
     def training_target(values, inputs):

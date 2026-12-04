@@ -12,21 +12,61 @@ python -m model_comparison.improvements --seeds 42 43 44
 
 # Network settings, consumption history, and station averaging
 python -m model_comparison.improvements --stage tuning --base scaled_residual_temperature_history --seeds 42 43 44
+
+# Station and input comparisons, each using three-seed ensembles
+python -m model_comparison.improvements --stage inputs
 ```
 
+The `inputs` stage trains four variants with seeds **42, 43, 44**, using the same
+prepared training/validation rows and the selected network settings. The default
+three stations are **Helsinki-Vantaa, Kuopio and Rovaniemi**. Change them with
+`--stations "Helsinki-Vantaa" "Kuopio" "Rovaniemi"`; full station names also work.
+Exactly three different stations and three seeds are required.
+
+Each run saves two graph sets:
+
+| Folder within the run | Compared ensembles |
+| --- | --- |
+| `station_comparison/` | All stations versus the three selected stations; both keep calendar and full consumption history. |
+| `input_comparison/` | Calendar only; calendar + consumption history; calendar + consumption history + weather. |
+
+Each folder contains `prediction_example.png` for the first validation week,
+`comparison.png` with MAE bars over the **entire validation period**, and a
+`comparison_summary.csv`. Actual consumption is blue; the following colors match
+the model lines and MAE bars. Previous-day and previous-week baselines remain in
+the CSV reports but are omitted from these graphs. The bar values
+are errors of the averaged predictions, rather than averages of individual seed
+errors. Seed predictions, ensemble membership, station mapping, and feature
+lists are saved in the run's CSV/JSON files.
+
+Calendar-only predicts scaled consumption directly, without access to any
+consumption baseline. The other variants use scaled residuals and all selected
+consumption lags/averages. Weather variants also include temperature history;
+the three-station variant excludes weather and temperature history from every
+other station. These runs use the existing development validation period, not
+the November frozen prediction files. Add `--epochs 1` for a workflow check;
+use the default epoch budget for model comparisons.
+
 Improvement runs accept `--variants` to limit experiments and `--reference-run`
-to reuse a verified reference. Add `--epochs 1 --seeds 42` for a quick workflow check.
+to reuse a verified reference in the `core` and `tuning` stages.
+Add `--epochs 1 --seeds 42` for a quick workflow check of those stages.
 
 Run the temporal-feature, training-statistics, and saved-model checks:
 
 ```powershell
-python -m unittest model_comparison.test_improvements model_comparison.test_prediction model_comparison.test_forecast_download
+python -m unittest model_comparison.test_improvements model_comparison.test_prediction model_comparison.test_forecast_download model_comparison.test_input_comparison
 ```
 
 Outputs are saved under `results/`, with improvement runs in `results/improvements/`.
 MAE/RMSE use MW; MSE plots use MW². For scaled targets, raw history columns
 `loss`/`mse`/`mae` use scaled units. Evaluation uses observed-weather development
 validation, not an independent final test.
+
+Frozen prediction checks cover consumption gaps, delayed feeds, missing weather,
+saved-median fallbacks, and exclusion of future consumption. Input estimates are
+saved separately from actual targets; baseline metrics can have fewer scored
+observations when their measured lag values are missing. See
+[input fallback rules](../data/README.md).
 
 ## Command-line flags
 

@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 
 from pathlib import Path
+import json
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,7 +14,7 @@ from sklearn.preprocessing import StandardScaler
 
 from model_support.inputs import read_electricity, read_weather, merge_frames, align_weather, timestamps, associate_forecast_stations
 from model_support.features import temperature_history, consumption_history
-from model_support.prediction import build_frozen_inputs, calendar_features, load_prediction_data
+from model_support.prediction import build_frozen_inputs, calendar_features, load_prediction_data, prepare_consumption_history, predict
 
 # ================================================================================================
 # Check frozen transformations, temporal availability, and raw export handling
@@ -70,15 +72,94 @@ class FrozenPredictionTests(unittest.TestCase):
         following_day = self.index + pd.Timedelta(days=1)
         self.assertFalse(np.array_equal(self.inputs(index=following_day), self.inputs(changed, following_day)))
 
-    def test_gap_is_not_replaced_by_a_different_row(self):
-        missing = self.raw.drop(index=self.index[0] - pd.Timedelta(hours=24))
-        with self.assertRaisesRegex(ValueError, "Missing consumption history"):
+    def test_gap_keeps_exact_timestamp_and_uses_past_measurement(self):
+        time = self.index[0] - pd.Timedelta(hours=24)
+        missing = self.raw.drop(index=time)
+        diagnostics = {}
+        inputs, _ = build_frozen_inputs(missing, self.index, self.configuration,
+            self.preprocessing["base"], self.preprocessing, diagnostics=diagnostics)
+        record = diagnostics["consumption_gap_fills"].set_index("Time").loc[time]
+        self.assertEqual(record.source_time, time - pd.Timedelta(minutes=15))
+        self.assertEqual(record.estimated_MW, self.raw.loc[record.source_time, "electricity_MW"])
+        self.assertTrue(np.isfinite(inputs).all())
+        self.assertNotIn(time, missing.index)
+
+    def test_stale_consumption_tail_uses_measured_values_without_future_leakage(self):
+        start = self.index.min()
+        changed = self.raw.copy()
+        changed.loc[(changed.index >= start - pd.Timedelta(hours=3)) & (changed.index < start), "electricity_MW"] = np.nan
+        original = changed.copy()
+        diagnostics = {}
+        inputs, _ = build_frozen_inputs(changed, self.index, self.configuration,
+            self.preprocessing["base"], self.preprocessing, forecast_start=start, diagnostics=diagnostics)
+        fills = diagnostics["consumption_gap_fills"]
+        self.assertEqual(len(fills), 12)
+        self.assertEqual(fills.method.value_counts().to_dict(), {"previous_1d": 8, "recent_measurement": 4})
+        self.assertTrue((fills.source_time < fills.Time).all())
+        self.assertTrue(diagnostics["consumption_history"].loc[start:].isna().all())
+        changed.loc[changed.index >= start, "electricity_MW"] = 999999
+        np.testing.assert_array_equal(inputs, self.inputs(changed, forecast_start=start))
+        pd.testing.assert_frame_equal(original.loc[original.index < start], changed.loc[changed.index < start])
+
+    def test_estimates_are_not_chained_to_fill_long_outages(self):
+        series = self.raw.electricity_MW.copy()
+        series.loc[series.index >= self.index.min() - pd.Timedelta(days=16)] = np.nan
+        filled, records = prepare_consumption_history(series, self.index, self.index.min())
+        self.assertTrue(pd.isna(filled.iloc[-1]))
+        self.assertEqual(records.iloc[-1].method, "saved_feature_medians")
+        self.assertTrue(records.loc[records.source_time.notna(), "source_time"].isin(series.dropna().index).all())
+        self.assertTrue(np.isfinite(self.inputs(self.raw.assign(electricity_MW=series))).all())
+
+    def test_missing_history_uses_saved_medians_without_fitting(self):
+        missing = self.raw.assign(electricity_MW=np.nan)
+        with patch.object(StandardScaler, "fit", side_effect=AssertionError("Prediction must not fit a scaler")):
+            inputs, imputed = build_frozen_inputs(missing, self.index, self.configuration,
+                self.preprocessing["base"], self.preprocessing)
+        self.assertTrue(np.isfinite(inputs).all())
+        self.assertEqual(imputed["consumption_lag_24h"], len(self.index))
+        self.assertTrue(missing.electricity_MW.isna().all())
+
+    def test_short_weather_history_uses_saved_feature_medians(self):
+        short = self.raw.loc[self.raw.index >= self.index.min() - pd.Timedelta(hours=48)]
+        inputs, imputed = build_frozen_inputs(short, self.index, self.configuration,
+            self.preprocessing["base"], self.preprocessing)
+        self.assertTrue(np.isfinite(inputs).all())
+        self.assertGreater(imputed["Station_temperature_mean_72h"], 0)
+
+    def test_missing_weather_rows_use_saved_medians_but_absent_forecast_is_rejected(self):
+        missing = self.raw.copy()
+        columns = self.preprocessing["base"]["weather_columns"]
+        missing.loc[self.index[:4], columns] = np.nan
+        self.assertTrue(np.isfinite(self.inputs(missing)).all())
+        missing.loc[self.index, columns] = np.nan
+        with self.assertRaisesRegex(ValueError, "No prediction weather"):
             self.inputs(missing)
 
-    def test_missing_weather_history_has_actionable_error(self):
-        short = self.raw.loc[self.raw.index >= self.index.min() - pd.Timedelta(hours=48)]
-        with self.assertRaisesRegex(ValueError, "72 hours of weather history"):
-            self.inputs(short)
+    def test_saved_predictions_keep_missing_actuals_and_score_available_baselines(self):
+        raw = self.raw.copy()
+        raw.loc[self.index[0], "electricity_MW"] = np.nan
+        raw.loc[self.index[1] - pd.Timedelta(hours=24), "electricity_MW"] = np.nan
+        configuration = {**self.configuration, "model_files": ["test.keras"], "file_sha256": {}}
+        model = SimpleNamespace(input_shape=(None, len(configuration["input_feature_columns"])),
+            predict=lambda inputs, **kwargs: np.full((len(inputs), 1), 12000.))
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(model_dir=Path(directory), data_dir=Path(directory),
+                history_dir=Path(directory), results_dir=Path(directory), weather_kind="observations")
+            with patch("model_support.prediction.load_bundle", return_value=(configuration, self.preprocessing["base"], self.preprocessing)), \
+                 patch("model_support.prediction.load_prediction_data", return_value=(raw, [], raw)), \
+                 patch("keras.models.load_model", return_value=model), patch("builtins.print"):
+                output = predict(args, self.index.min(), self.index.max() + pd.Timedelta(minutes=15))
+            predictions = pd.read_csv(output / "predictions.csv")
+            metrics = pd.read_csv(output / "metrics.csv").set_index("prediction")
+            report = json.loads((output / "prediction_config.json").read_text())
+            self.assertTrue(pd.isna(predictions.actual_MW.iloc[0]))
+            self.assertTrue(pd.isna(predictions.previous_day.iloc[1]))
+            self.assertTrue(np.isfinite(predictions.predicted_MW).all())
+            self.assertEqual(metrics.loc["predicted_MW", "observations"], 95)
+            self.assertEqual(metrics.loc["previous_day", "observations"], 94)
+            self.assertEqual(metrics.loc["previous_week", "observations"], 95)
+            self.assertEqual(report["consumption_gap_methods"], {"recent_measurement": 1})
+        self.assertTrue(pd.isna(raw.loc[self.index[0], "electricity_MW"]))
 
     def test_later_dates_work_with_recent_history(self):
         shifted = self.raw.copy()

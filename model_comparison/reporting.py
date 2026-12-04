@@ -4,7 +4,75 @@
 import numpy as np
 import pandas as pd
 
-from model_support.results import plt
+from model_support.results import calculate_metrics, plt, save_prediction_reports
+
+INPUT_COMPARISON_GROUPS = {
+    "station_comparison": {
+        "history_weather_calendar_ensemble": "All stations",
+        "three_station_history_weather_calendar_ensemble": "Three stations"
+    },
+    "input_comparison": {
+        "calendar_only_ensemble": "Cal.",
+        "history_calendar_ensemble": "Cal. + hist.",
+        "history_weather_calendar_ensemble": "Cal. + hist. + weather"
+    }
+}
+
+# ================================================================================================
+# Plot seed ensembles separately from individual runs
+# ================================================================================================
+
+def add_seed_ensembles(predictions, experiments, seeds):
+
+    rows, ensembles = [], {}
+    if len(seeds) > 1:
+        for experiment in experiments:
+            name = f"{experiment}_ensemble"
+            members = [f"{experiment}_seed{seed}" for seed in seeds]
+            values = predictions[members].to_numpy(dtype=np.float64).mean(axis=1)
+            predictions[name] = values
+            rows.append({"experiment": name, "seed": None, "source": "seed_ensemble",
+                         **calculate_metrics(predictions.actual_MW, values)})
+            ensembles[name] = {"members": members, "weight_per_member": 1 / len(members)}
+    return rows, ensembles
+
+
+def save_input_comparison_reports(output_directory, predictions):
+
+    required = {"actual_MW", "previous_day", "previous_week"} | {
+        column for group in INPUT_COMPARISON_GROUPS.values() for column in group
+    }
+    missing = required - set(predictions)
+    if missing:
+        raise ValueError("Missing input-comparison predictions: " + ", ".join(sorted(missing)))
+    if not np.isfinite(predictions[list(required)].to_numpy(dtype=float)).all():
+        raise ValueError("Input comparison requires finite predictions on the same validation rows.")
+    for name, models in INPUT_COMPARISON_GROUPS.items():
+        directory = output_directory / name
+        directory.mkdir(exist_ok=True)
+        labels = {"actual_MW": "Actual", **models,
+                  "previous_day": "Prev. day", "previous_week": "Prev. week"}
+        save_prediction_reports(directory, predictions[["actual_MW", *models, "previous_day", "previous_week"]],
+            ["actual_MW", *models], example_labels=labels)
+        rows = [{"prediction": column, "label": labels[column], "observations": len(predictions),
+                 **calculate_metrics(predictions.actual_MW, predictions[column])}
+                for column in [*models, "previous_day", "previous_week"]]
+        table = pd.DataFrame(rows)
+        table.to_csv(directory / "comparison_summary.csv", index=False)
+        plotted = table.loc[table.prediction.isin(models)]
+        # Match the line colors: actual is blue, followed by each model.
+        colors = [f"C{position}" for position in range(1, len(models) + 1)]
+        figure, axis = plt.subplots(figsize=(12, 5))
+        bars = axis.barh(plotted.label, plotted.mae_MW, color=colors)
+        axis.bar_label(bars, fmt="%.1f MW", padding=4)
+        axis.invert_yaxis()
+        axis.set_xlim(0, plotted.mae_MW.max() * 1.18 if plotted.mae_MW.max() else 1)
+        axis.set_xlabel("Validation MAE (MW), lower is better")
+        axis.set_title("Weather station comparison" if name == "station_comparison" else "Input data comparison")
+        axis.grid(axis="x")
+        figure.tight_layout()
+        figure.savefig(directory / "comparison.png")
+        plt.close(figure)
 
 # ================================================================================================
 # Summarize validation metrics and variation between random seeds

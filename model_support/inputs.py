@@ -68,7 +68,7 @@ def merge_frames(frames):
     return result.sort_index()
 
 
-def read_electricity(directory):
+def read_electricity(directory, warn_off_grid=True):
 
     frames, files = [], sorted(Path(directory).glob("*.csv"))
     for path in files:
@@ -79,7 +79,8 @@ def read_electricity(directory):
         values = pd.DataFrame({"electricity_MW": numeric(frame[target]).to_numpy()}, index=time_column(frame, require_grid=False))
         on_grid = values.index.asi8 % INTERVAL.value == 0
         if not on_grid.all():
-            warnings.warn(f"Ignoring {int((~on_grid).sum())} off-grid consumption timestamps in {path.name}; missing intervals are not invented.", stacklevel=2)
+            if warn_off_grid:
+                warnings.warn(f"Ignoring {int((~on_grid).sum())} off-grid consumption timestamps in {path.name}; missing intervals remain unmeasured.", stacklevel=2)
             values = values.loc[on_grid]
         if values.index.has_duplicates:
             raise ValueError(f"Duplicate consumption timestamps in {path.name}")

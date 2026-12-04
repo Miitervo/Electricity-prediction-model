@@ -13,7 +13,7 @@ Run `main.py --predict` from the project root; no manual preprocessing is needed
 All timestamps are interpreted as UTC
 unless they contain an explicit offset. Calendar features use Finnish local time.
 
-For prediction starting at time **T**, provide:
+For prediction starting at time **T**, the recommended coverage is:
 
 | Folder | Data | Required period |
 | --- | --- | --- |
@@ -23,14 +23,25 @@ For prediction starting at time **T**, provide:
 
 The loader also reads existing `training_data/electricity/` and
 `training_data/weather/`, so October history need not be copied for November.
-For a later date, add the recent measurements here; an old training archive
-cannot bridge a gap in recent history. `--history-dir` selects another archive.
+For a later date, add the recent measurements here. `--history-dir` selects
+another archive. Incomplete or delayed measurements no longer stop prediction.
 
 The model uses consumption lags at 24/48/72/168/336 hours and consumption averages
 ending 24 hours before each target. It uses temperature lags/averages up to
-72 hours. Missing required consumption features cause an error. Small weather
-gaps use frozen training medians and are recorded in the prediction report;
-the initial temperature history requires at least 75% coverage per station.
+72 hours. Missing consumption inputs first use the last measurement within one
+hour, then the same UTC quarter-hour 1, 2, 7, or 14 days earlier, then the last
+measurement within 24 hours. Only earlier measured values are used; estimates
+are never chained. Remaining missing consumption/weather features use the
+saved training medians, without retraining. Temperature averages still require
+75% coverage; otherwise that feature uses its saved median.
+
+This also handles a delayed live consumption feed. Missing actual consumption
+stays missing for scoring and plotting. Each run saves input estimates and their
+sources in `processed_data/consumption_gap_fills.csv`, the resulting history in
+`processed_data/consumption_history.csv`, and feature-imputation counts in
+`prediction_config.json`. Long gaps or missing whole history periods can run
+using median features, but predictions become less reliable. Empty weather
+periods, missing station columns, and invalid formats still need correcting.
 
 Standard Fingrid consumption exports and FMI observation downloads are read
 directly. Hourly weather values are held for at most 45 minutes to match the
@@ -58,8 +69,8 @@ UTC CSV and source metadata in `forecast/`, then predicts using that exact
 snapshot. Older files remain available but do not override the new snapshot.
 Without `--start`, the prediction window starts at the next whole UTC hour after
 downloading. An explicit `--start` must be a future whole hour. Use `--hours` for
-a shorter horizon; `--end` requires an explicit `--start`. Recent measured
-consumption and observed weather must still cover the required history.
+a shorter horizon; `--end` requires an explicit `--start`. Supply recent measured
+consumption and observed weather when available; gaps use the fallbacks above.
 
 For download only, run `python fetch_forecasts.py`. The standalone script derives
 municipalities from `training_data/processed_data/electricity_and_weather.csv`;
@@ -104,7 +115,8 @@ For November evaluation, put observation exports for the whole month in
 `weather/` and actual November consumption in `electricity/`; `forecast/` is
 unused in observation mode. Consumption supplies scores and measured history for
 later daily predictions. Model predictions are never fed back as consumption
-history. Prepared inputs and reports are saved under `predictions/`, leaving the
+history. Baseline metrics use only available measured lag values; check their
+observation counts when comparing scores. Prepared inputs and reports are saved under `predictions/`, leaving the
 frozen model and its preprocessing files unchanged.
 
 For source credits and reuse notices, see [data attribution and licences](../DATA_SOURCES.md).

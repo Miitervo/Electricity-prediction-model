@@ -33,25 +33,59 @@ def calendar_features(index):
     }, index=index)
 
 
-def build_frozen_inputs(raw, index, configuration, base, extra, forecast_start=None):
+def prepare_consumption_history(consumption, index, forecast_start=None):
+
+    # Estimate inputs only. Never use later measurements or recursively reuse estimates.
+    end = index.max() - pd.Timedelta(hours=24)
+    if forecast_start is not None:
+        end = min(end, forecast_start - pd.Timedelta(minutes=15))
+    measured = consumption.loc[consumption.index <= end].copy()
+    filled = measured.copy()
+    available = measured.dropna()
+    records = []
+    for time in measured.index[measured.isna()]:
+        position = available.index.searchsorted(time) - 1
+        previous = available.index[position] if position >= 0 else None
+        source, method = None, None
+        if previous is not None and time - previous <= pd.Timedelta(hours=1):
+            source, method = previous, "recent_measurement"
+        else:
+            for days in [1, 2, 7, 14]:
+                candidate = time - pd.Timedelta(days=days)
+                if pd.notna(measured.get(candidate, np.nan)):
+                    source, method = candidate, f"previous_{days}d"
+                    break
+            if source is None and previous is not None and time - previous <= pd.Timedelta(hours=24):
+                source, method = previous, "recent_measurement"
+        value = measured.loc[source] if source is not None else np.nan
+        filled.loc[time] = value
+        records.append({"Time": time, "estimated_MW": value,
+                        "method": method or "saved_feature_medians", "source_time": source})
+    return filled, pd.DataFrame(records, columns=["Time", "estimated_MW", "method", "source_time"])
+
+
+def build_frozen_inputs(raw, index, configuration, base, extra, forecast_start=None, diagnostics=None):
 
     raw = raw.copy().sort_index()
     if raw.index.has_duplicates or raw.index.hasnans:
         raise ValueError("Prediction source timestamps must be valid and unique.")
-    if forecast_start is not None:
-        raw.loc[raw.index >= forecast_start, "electricity_MW"] = np.nan
+    # Restore absent rows on the time grid rather than shifting lag timestamps.
+    timeline = pd.date_range(min(raw.index.min(), index.min() - pd.Timedelta(days=14)),
+                             max(raw.index.max(), index.max()), freq="15min", name="Time")
+    raw = raw.reindex(timeline)
+    consumption, fills = prepare_consumption_history(raw.electricity_MW, index, forecast_start)
+    raw["electricity_MW"] = consumption.reindex(raw.index)
+    if diagnostics is not None:
+        diagnostics["consumption_gap_fills"] = fills
+        diagnostics["consumption_history"] = raw.electricity_MW.copy()
     weather = base["weather_columns"]
     missing_columns = set(weather) - set(raw)
     if missing_columns:
         raise ValueError("Missing weather columns: " + ", ".join(sorted(missing_columns)))
     current = raw[weather].reindex(index)
-    if current.isna().all(axis=1).any():
-        raise ValueError("Prediction weather is missing at one or more requested timestamps.")
+    if current.isna().all().all():
+        raise ValueError("No prediction weather values in the requested period.")
     temperature_columns = [c for c in weather if c.endswith("_temperature")]
-    history = raw[temperature_columns].loc[(raw.index >= index.min() - pd.Timedelta(hours=72)) & (raw.index < index.min())]
-    insufficient = history.count().loc[lambda values: values < 216].index.tolist()
-    if insufficient:
-        raise ValueError("Provide 72 hours of weather history (at least 75% coverage) for: " + ", ".join(insufficient))
     frame = pd.concat([raw[weather], calendar_features(raw.index)], axis=1)
     for hours in [24, 168]:
         frame[f"consumption_lag_{hours}h"] = raw.electricity_MW.reindex(raw.index - pd.Timedelta(hours=hours)).to_numpy()
@@ -59,11 +93,6 @@ def build_frozen_inputs(raw, index, configuration, base, extra, forecast_start=N
         "temperature": temperature_history(raw[temperature_columns]),
         "consumption": consumption_history(raw.electricity_MW)
     }
-    consumption = pd.concat([frame[["consumption_lag_24h", "consumption_lag_168h"]], added["consumption"]], axis=1).reindex(index)
-    missing = consumption.isna()
-    if missing.any().any():
-        examples = [f"{column}: {missing.index[missing[column]][0].isoformat()}" for column in missing if missing[column].any()]
-        raise ValueError("Missing consumption history. Supply the previous 14 days of 15-minute measurements. Missing features at target times: " + "; ".join(examples))
     transformed, imputed = [], {}
     for name, values, preprocessing in [("base", frame, base), *[(name, values, extra[name]) for name, values in added.items()]]:
         columns = preprocessing["feature_columns"]
@@ -88,7 +117,7 @@ def load_prediction_data(data_directory, history_directory, start, end, weather_
     data_directory, history_directory = Path(data_directory), Path(history_directory)
     if weather_kind == "forecast" and end - start > pd.Timedelta(hours=24):
         raise ValueError("Forecast mode supports up to 24 hours per issue time. Use observations mode for rolling monthly evaluation.")
-    new_electricity, new_electricity_files = read_electricity(data_directory / "electricity")
+    new_electricity, new_electricity_files = read_electricity(data_directory / "electricity", warn_off_grid=False)
     new_weather, new_weather_files = read_weather(data_directory / "weather")
     forecast_files = []
     if weather_kind == "forecast":
@@ -99,7 +128,7 @@ def load_prediction_data(data_directory, history_directory, start, end, weather_
         prediction_weather = new_weather
         if prediction_weather.empty:
             raise ValueError("Add prediction observation CSVs to data/weather/ (including the requested period).")
-    old_electricity, old_electricity_files = read_electricity(history_directory / "electricity")
+    old_electricity, old_electricity_files = read_electricity(history_directory / "electricity", warn_off_grid=False)
     old_weather, old_weather_files = read_weather(history_directory / "weather")
     index = pd.date_range(start - pd.Timedelta(days=14), end, freq="15min", inclusive="left", name="Time")
     electricity = merge_frames([old_electricity, new_electricity]).reindex(index)
@@ -140,17 +169,18 @@ def predict(args, start, end):
         missing = set(base["weather_columns"]) - set(target_weather)
         if missing:
             raise ValueError("Forecast input is missing model weather columns: " + ", ".join(sorted(missing)))
-        if target_weather[base["weather_columns"]].isna().all(axis=1).any():
-            raise ValueError("Forecast weather does not cover the full requested horizon.")
-        unavailable = target_weather[base["weather_columns"]].columns[target_weather[base["weather_columns"]].isna().all()].tolist()
-        if unavailable:
-            raise ValueError("No forecast values in the requested period for: " + ", ".join(unavailable))
+        if target_weather[base["weather_columns"]].isna().all().all():
+            raise ValueError("No forecast weather values in the requested period.")
+    diagnostics = {}
     inputs, imputed = build_frozen_inputs(raw, index, configuration, base, extra,
-        forecast_start=start if args.weather_kind == "forecast" else None)
+        forecast_start=start if args.weather_kind == "forecast" else None, diagnostics=diagnostics)
     output = create_run_directory(args.results_dir)
     processed = output / "processed_data"
     processed.mkdir()
     raw.to_csv(processed / "electricity_and_weather.csv")
+    fills = diagnostics["consumption_gap_fills"]
+    fills.to_csv(processed / "consumption_gap_fills.csv", index=False)
+    diagnostics["consumption_history"].to_csv(processed / "consumption_history.csv")
     np.savez_compressed(processed / "prediction_inputs.npz", X=inputs,
         timestamps=index.astype(str).to_numpy(dtype=str), feature_columns=np.array(configuration["input_feature_columns"], dtype=str))
     predictions = pd.DataFrame({"actual_MW": raw.electricity_MW.reindex(index)}, index=index)
@@ -170,8 +200,9 @@ def predict(args, start, end):
     scored = predictions.actual_MW.notna()
     rows = []
     for name in [*member_names, "predicted_MW", "previous_day", "previous_week"]:
-        if scored.any():
-            rows.append({"prediction": name, "observations": int(scored.sum()), **calculate_metrics(predictions.loc[scored, "actual_MW"], predictions.loc[scored, name])})
+        available = scored & predictions[name].notna()
+        if available.any():
+            rows.append({"prediction": name, "observations": int(available.sum()), **calculate_metrics(predictions.loc[available, "actual_MW"], predictions.loc[available, name])})
     pd.DataFrame(rows, columns=["prediction", "observations", "mae_MW", "rmse_MW", "bias_MW", "r2"]).to_csv(output / "metrics.csv", index=False)
     plot = predictions.loc[predictions.index < start + pd.Timedelta(days=7), ["actual_MW", "predicted_MW"]].copy()
     plot.index = plot.index.tz_convert("Europe/Helsinki")
@@ -189,15 +220,21 @@ def predict(args, start, end):
         "model_directory": str(Path(args.model_dir).resolve()), "model_sha256": configuration["file_sha256"],
         "start_utc": start.isoformat(), "end_utc_exclusive": end.isoformat(), "weather_kind": args.weather_kind,
         "evaluation": "Rolling daily 24-hour predictions using measured history." if args.weather_kind == "observations" else "Single forecast issued at the start; future consumption excluded from inputs.",
-        "prediction_observations": len(index), "scored_observations": int(scored.sum()), "imputed_weather_features": imputed,
+        "prediction_observations": len(index), "scored_observations": int(scored.sum()), "imputed_features": imputed,
+        "imputed_weather_features": {name: count for name, count in imputed.items() if not name.startswith("consumption_")},
+        "consumption_gap_methods": {name: int(count) for name, count in fills.method.value_counts().items()},
+        "consumption_gap_policy": "Past measurements only: carry up to 1h, previous 1/2/7/14 days, carry up to 24h, then saved feature medians. Estimates are never used as actual targets.",
+        "baseline_scoring": "Each method is scored only where both its prediction and measured actual consumption exist; observation counts may differ.",
         "forecast_station_mapping": prediction_weather.attrs.get("station_mapping", {}),
         "fetched_forecast_file": str(args.fetched_forecast_file.resolve()) if getattr(args, "fetched_forecast_file", None) is not None else None,
         "source_sha256": {str(path.resolve()): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
     }
     (output / "prediction_config.json").write_text(json.dumps(report, indent=4), encoding="utf-8")
     print("Predicted intervals:", len(index), "; scored intervals:", int(scored.sum()))
+    if len(fills):
+        print("Consumption history gaps handled:", len(fills), "; details in processed_data/consumption_gap_fills.csv")
     if imputed:
-        print("Weather feature values filled with saved training medians:", sum(imputed.values()))
+        print("Missing feature values filled with saved training medians:", sum(imputed.values()))
     if rows:
         print(f"Ensemble MAE: {next(row['mae_MW'] for row in rows if row['prediction'] == 'predicted_MW'):.2f} MW")
     print("Saved predictions to:", output)

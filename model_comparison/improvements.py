@@ -12,15 +12,15 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from neural_network_prototype import BATCH_SIZE, EPOCHS, LEARNING_RATE, PATIENCE
+from neural_network_prototype import BATCH_SIZE, EPOCHS, LEARNING_RATE, PATIENCE, MODEL_SETTINGS
 from model_support.data import PREPARED_DATA_FILE, PROCESSED_DATA_DIRECTORY, load_prepared_data
 from model_support.results import (
     calculate_metrics, create_run_directory, save_model_artifacts,
     save_prediction_reports, save_run_configuration
 )
-from model_comparison.features import prepare_feature_views
+from model_comparison.features import prepare_feature_views, prepare_input_comparison
 from model_comparison.experiment_training import train_experiment
-from model_comparison.reporting import save_comparison_summary
+from model_comparison.reporting import add_seed_ensembles, save_comparison_summary, save_input_comparison_reports
 
 # ================================================================================================
 # 1. Controlled comparisons using existing data only
@@ -64,6 +64,14 @@ def tuning_settings(base_name):
         }
     }
     return {name: {**copy.deepcopy(base), **change} for name, change in changes.items()}
+
+
+def input_settings():
+
+    # Calendar-only learns scaled consumption directly; no hidden consumption baseline.
+    names = ["calendar_only", "history_calendar", "history_weather_calendar", "three_station_history_weather_calendar"]
+    return {name: {**copy.deepcopy(MODEL_SETTINGS), "view": name,
+                   "target": "scaled" if name == "calendar_only" else "scaled_residual"} for name in names}
 
 # ================================================================================================
 # 2. Reuse an existing reference only when data, feature order, and settings match
@@ -125,23 +133,27 @@ def reuse_reference(directory, source_experiment, destination_name, settings, vi
 # 3. Run core experiments or focused tuning against a specified core configuration
 # ================================================================================================
 
-def main():
+def main(argv=None):
 
     parser = argparse.ArgumentParser(description="Compare improvements using existing consumption and weather data.")
-    parser.add_argument("--stage", choices=["core", "tuning"], default="core")
+    parser.add_argument("--stage", choices=["core", "tuning", "inputs"], default="core")
     parser.add_argument("--base", choices=CORE_SETTINGS, default="scaled_residual")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
     parser.add_argument("--epochs", type=int, default=EPOCHS)
     parser.add_argument("--variants", nargs="+", help="Run only the named configurations, plus the reference.")
     parser.add_argument("--reference-run", type=Path)
+    parser.add_argument("--stations", nargs=3, default=["Helsinki-Vantaa", "Kuopio", "Rovaniemi"],
+        help="Three stations for --stage inputs; municipality aliases or full station names.")
     parser.add_argument("--results-dir", type=Path, default=RESULTS_DIRECTORY)
     parser.add_argument("--verbose", type=int, choices=[0, 1, 2], default=0)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.epochs < 1 or len(set(args.seeds)) != len(args.seeds) or any(seed < 0 or seed >= 2**32 for seed in args.seeds):
         parser.error("Epochs must be positive and seeds must be unique valid integers.")
 
-    configurations = CORE_SETTINGS if args.stage == "core" else tuning_settings(args.base)
-    reference = "combined_reference" if args.stage == "core" else "tuning_reference"
+    if args.stage == "inputs" and (len(args.seeds) != 3 or args.variants or args.reference_run):
+        parser.error("The inputs comparison requires exactly three seeds and all four configurations; omit --variants and --reference-run.")
+    configurations = CORE_SETTINGS if args.stage == "core" else tuning_settings(args.base) if args.stage == "tuning" else input_settings()
+    reference = {"core": "combined_reference", "tuning": "tuning_reference", "inputs": "history_weather_calendar"}[args.stage]
     if args.variants:
         if not set(args.variants).issubset(configurations):
             parser.error("Unknown variant. Available variants: " + ", ".join(configurations))
@@ -149,6 +161,7 @@ def main():
 
     prepared = load_prepared_data()
     views, feature_metadata = prepare_feature_views(prepared)
+    station_mapping = prepare_input_comparison(prepared, views, args.stations) if args.stage == "inputs" else None
     output_directory = create_run_directory(args.results_dir)
     experiments = {name: views[settings["view"]]["columns"] for name, settings in configurations.items()}
     save_run_configuration(
@@ -165,6 +178,12 @@ def main():
                    "reference_run": str(args.reference_run.resolve()) if args.reference_run else None,
                    "early_stopping_monitor": "val_mse", "saved_model_output_units": "MW",
                    "history_units": "loss/mse/mae are optimization units; *_MW and *_MW2 columns are consumption errors."})
+    if args.stage == "inputs":
+        config.update({"selected_station_mapping": station_mapping,
+                       "comparison_groups": {
+                           "station_comparison": "All versus three weather stations; both retain calendar and full consumption history.",
+                           "input_comparison": "Calendar, calendar + consumption history, calendar + consumption history + weather."
+                       }})
     config_file.write_text(json.dumps(config, indent=4, ensure_ascii=False) + "\n", encoding="utf-8")
     joblib.dump(feature_metadata, output_directory / "feature_preprocessing.pkl")
 
@@ -181,6 +200,8 @@ def main():
     print("Saving improvement comparison to:", output_directory, flush=True)
     print("Shared rows:", len(prepared["y_train"]), "training;", len(prepared["y_val"]), "validation", flush=True)
     print("Observed-weather development comparison; no new data or independent test period.", flush=True)
+    if station_mapping:
+        print("Three-station model:", ", ".join(station_mapping.values()), flush=True)
     transformations = {}
 
     for experiment, settings in configurations.items():
@@ -217,20 +238,14 @@ def main():
         predictions.to_csv(output_directory / "validation_predictions.csv")
 
     # Average all requested seeds, with no fitting or selection of ensemble weights.
-    ensembles = {}
-    if len(args.seeds) > 1:
-        for experiment in configurations:
-            name = f"{experiment}_ensemble"
-            members = [f"{experiment}_seed{seed}" for seed in args.seeds]
-            values = predictions[members].mean(axis=1).to_numpy()
-            predictions[name] = values
-            rows.append({"experiment": name, "seed": None, "source": "seed_ensemble",
-                         **calculate_metrics(prepared["y_val"], values)})
-            ensembles[name] = {"members": members, "weight_per_member": 1 / len(members)}
+    ensemble_rows, ensembles = add_seed_ensembles(predictions, configurations, args.seeds)
+    rows.extend(ensemble_rows)
     (output_directory / "ensembles.json").write_text(json.dumps(ensembles, indent=4), encoding="utf-8")
     pd.DataFrame(rows).to_csv(output_directory / "metrics.csv", index=False)
     predictions.to_csv(output_directory / "validation_predictions.csv")
     summary = save_comparison_summary(output_directory, rows, reference)
+    if args.stage == "inputs":
+        save_input_comparison_reports(output_directory, predictions)
 
     table = pd.DataFrame(rows)
     reference_rows = table.loc[table.experiment == reference].set_index("seed")
